@@ -1,0 +1,106 @@
+name: Build & Release Rootful DEB
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootful:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies (ldid, dpkg)
+        run: |
+          brew install ldid dpkg
+
+      - name: Setup Theos
+        run: |
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$GITHUB_WORKSPACE/theos"
+          echo "THEOS=$GITHUB_WORKSPACE/theos" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/theos/bin" >> "$GITHUB_PATH"
+
+      - name: Install iPhoneOS 12.4 SDK
+        run: |
+          mkdir -p "$THEOS/sdks"
+          if curl -fsSL "https://github.com/theos/sdks/releases/latest/download/iPhoneOS12.4.sdk.tar.xz" -o /tmp/sdk.tar.xz; then
+            tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          elif curl -fsSL "https://github.com/theos/sdks/releases/latest/download/iPhoneOS14.5.sdk.tar.xz" -o /tmp/sdk.tar.xz; then
+            tar -xJf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          else
+            git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
+            cp -R /tmp/theos-sdks/iPhoneOS12.4.sdk "$THEOS/sdks/" || cp -R /tmp/theos-sdks/iPhoneOS*.sdk "$THEOS/sdks/"
+          fi
+          ls -la "$THEOS/sdks"
+
+      - name: Compile rootful tweak (iOS 12.0+)
+        run: |
+          SDK_VER="$(ls "$THEOS/sdks" | sed -n 's/^iPhoneOS\([0-9.]*\)\.sdk$/\1/p' | head -n 1)"
+          echo "SDK detecte: ${SDK_VER:-12.4}"
+          if ! make clean all THEOS_PACKAGE_SCHEME= ARCHS="arm64 arm64e" TARGET="iphone:clang:12.4:12.0"; then
+            echo "Fallback: compilation en arm64 uniquement (compatibilite SDK/Xcode du runner)..."
+            make clean all THEOS_PACKAGE_SCHEME= ARCHS="arm64" TARGET="iphone:clang:12.4:12.0"
+          fi
+          echo "Verification des architectures compilees:"
+          if [ -f ".theos/obj/debug/ZZSnowBoardStatusBarIOS12Fix.dylib" ]; then
+            file ".theos/obj/debug/ZZSnowBoardStatusBarIOS12Fix.dylib"
+          elif [ -f ".theos/obj/ZZSnowBoardStatusBarIOS12Fix.dylib" ]; then
+            file ".theos/obj/ZZSnowBoardStatusBarIOS12Fix.dylib"
+          else
+            file "$(find .theos/obj -maxdepth 3 -name 'ZZSnowBoardStatusBarIOS12Fix.dylib' -type f | head -n 1)"
+          fi
+
+      - name: Repack 1.0.8~Beta3 into 1.0.8.1~Beta3 (rootful)
+        run: |
+          chmod +x scripts/repack_rootful.sh
+          bash scripts/repack_rootful.sh
+
+      - name: Generate sharp Triforce WiFi theme (@1x/@2x/@3x Black & White)
+        run: |
+          python3 scripts/generate_triforce_theme.py
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: com.spark.snowboard.statusbar-1.0.8.1~Beta3-rootful
+          path: |
+            packages/com.spark.snowboard.statusbar_1.0.8.1~Beta3_iphoneos-arm.deb
+            packages/ZeldaTriforceWiFi_iOS12.theme.zip
+            packages/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v1.0.8.1-Beta3' }}
+          name: "SnowBoard StatusBar Extension 1.0.8.1~Beta3 (iOS 12.1.4 Rootful)"
+          make_latest: true
+          generate_release_notes: false
+          body: |
+            ### Paquet rootful pret pour iOS 12.1.4 (com.spark.snowboard.statusbar)
+            - **Paquet tweak** : `com.spark.snowboard.statusbar_1.0.8.1~Beta3_iphoneos-arm.deb` (basee sur `1.0.8~Beta3`, `iphoneos-arm`, compression `gzip`)
+            - **Theme Wi-Fi Triforce net** : `ZeldaTriforceWiFi_iOS12.theme.zip` (Noir sur blanc + Blanc sur noir, vectoriel 8x8 `@1x/@2x/@3x`, meme taille `15x13 pt` sur iPhone 7 et 8 Plus)
+            - **Prerequis** : `mobilesubstrate`, `com.spark.snowboard (>= 1.2.100)`, `firmware (>= 12.0)`
+
+            #### Ce que corrige ce build
+            1. Ajoute le hook `UIStatusBarDataNetworkItemView` manquant dans `1.0.8~Beta3` pour afficher les icones Wi-Fi (ex: Triforce) sur les iPhone non-notch (5s, 6, 6s, 7, 8, SE) sous iOS 12.1.4.
+            2. Corrige la race condition au demarrage et le cadrage `kCAGravityResizeAspect` sur `_UIStatusBarWifiSignalView` pour les iPhone X / XS / XS Max / XR.
+            3. Ajoute le support de secours pour les themes utilisant `Bundles/com.apple.UIKit/` ou d'anciens prefixes (`ColorOnGrayShadow_*`, `Silver_*`, `WhiteOnBlackEtch_*`, `Default_*`).
+            4. **Mode couleur** : `tint` (Noir sur blanc + Blanc sur noir fideles a *Zelda Triforce WiFi iOS 8* en mode `tint`).
+
+            #### Important apres installation
+            Activez **Ignorer les mises a jour** / **Hold** sur ce paquet dans Cydia, Zebra ou Sileo pour empecher le passage vers `2.0.6` (qui exige iOS 13+).
+          files: |
+            packages/com.spark.snowboard.statusbar_1.0.8.1~Beta3_iphoneos-arm.deb
+            packages/ZeldaTriforceWiFi_iOS12.theme.zip
+            packages/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
